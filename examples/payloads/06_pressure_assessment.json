@@ -1,0 +1,7 @@
+{
+  "boot_id": "b7f2c1a0-aa11-4c3d-9e2f-1234567890ab",
+  "interval_id": 1,
+  "from_monotonic_us": 720000000,
+  "to_monotonic_us": 780000000,
+  "threshold_ratio": 0.2
+}

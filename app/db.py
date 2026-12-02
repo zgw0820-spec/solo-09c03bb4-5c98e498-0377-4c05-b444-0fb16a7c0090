@@ -12,6 +12,12 @@ Design notes
 * Container intervals are half-open: ``[start_monotonic, end_monotonic)``.
 * ``(boot_id, journal_cursor)`` is unique: re-reading a journal excerpt is
   idempotent.
+* memory.pressure samples are cumulative cgroup v2 PSI ``full`` counters in
+  monotonic microseconds.  They may arrive before the run interval they
+  document; assessment joins them to an interval at read time, scoped by the
+  same ``boot_id`` and canonical cgroup path.  Each assessment runs on one
+  snapshot connection, so concurrent backfills never mix two evidence sets
+  inside a single evaluation.
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ from .models import (
     DiagnosisSummary,
     IntervalView,
     OomKillEntry,
+    PressureSampleInput,
+    PressureUnknownSegment,
 )
 
 SCHEMA = """
@@ -79,6 +87,27 @@ CREATE TABLE IF NOT EXISTS container_intervals (
 
 CREATE INDEX IF NOT EXISTS idx_interval_lookup
     ON container_intervals (boot_id, cgroup_path, start_monotonic);
+
+CREATE TABLE IF NOT EXISTS pressure_batches (
+    batch_id      TEXT PRIMARY KEY,
+    received      INTEGER NOT NULL,
+    applied       INTEGER NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_pressure_samples (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id               TEXT NOT NULL REFERENCES pressure_batches(batch_id),
+    boot_id                TEXT NOT NULL,
+    cgroup_path            TEXT NOT NULL,
+    sampled_monotonic_us   INTEGER NOT NULL,
+    full_total_us          INTEGER NOT NULL,
+    received_at            TEXT NOT NULL,
+    UNIQUE (boot_id, cgroup_path, sampled_monotonic_us)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pressure_lookup
+    ON memory_pressure_samples (boot_id, cgroup_path, sampled_monotonic_us);
 """
 
 
@@ -488,3 +517,275 @@ class Database:
         if status is not None:
             diagnoses = [d for d in diagnoses if d.attribution_status == status]
         return summary, diagnoses
+
+    # ----------------------------------------------------- memory.pressure PSI
+    def ingest_pressure_samples(
+        self, samples: Iterable[PressureSampleInput]
+    ) -> dict[str, Any]:
+        """Insert cgroup v2 memory.pressure ``full`` readings.
+
+        Samples are accepted without any known run interval: the join to a
+        container run happens at assessment time.  Re-submitting the same
+        ``(boot_id, cgroup_path, sampled_monotonic_us)`` reading is idempotent.
+        """
+
+        samples = list(samples)
+        batch_id = _new_batch_id()
+        now = _utcnow()
+        inserted_ids: list[int] = []
+        duplicated_keys: list[str] = []
+
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO pressure_batches (batch_id, received, applied, created_at) "
+                "VALUES (?, ?, 0, ?)",
+                (batch_id, len(samples), now),
+            )
+            inserted = 0
+            for sample in samples:
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO memory_pressure_samples (
+                            batch_id, boot_id, cgroup_path,
+                            sampled_monotonic_us, full_total_us, received_at
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            batch_id,
+                            sample.boot_id,
+                            sample.cgroup_path,
+                            sample.sampled_monotonic_us,
+                            sample.full_total_us,
+                            now,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    duplicated_keys.append(
+                        f"{sample.cgroup_path}@{sample.sampled_monotonic_us}"
+                    )
+                    continue
+                inserted += 1
+                inserted_ids.append(int(cur.lastrowid))
+            conn.execute(
+                "UPDATE pressure_batches SET applied = ? WHERE batch_id = ?",
+                (inserted, batch_id),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        return {
+            "batch_id": batch_id,
+            "received": len(samples),
+            "inserted": inserted,
+            "duplicates": len(duplicated_keys),
+            "inserted_ids": inserted_ids,
+            "duplicated_keys": duplicated_keys,
+        }
+
+    def list_pressure_samples(self, boot_id: str) -> list[dict[str, Any]]:
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, batch_id, boot_id, cgroup_path,
+                       sampled_monotonic_us, full_total_us
+                FROM memory_pressure_samples
+                WHERE boot_id = ?
+                ORDER BY cgroup_path, sampled_monotonic_us, id
+                """,
+                (boot_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [dict(row) for row in rows]
+
+    def assess_pressure(
+        self,
+        boot_id: str,
+        interval_id: int,
+        from_us: int,
+        to_us: int,
+        threshold_ratio: float,
+    ) -> dict[str, Any]:
+        """Bound the ``full`` stall ratio inside ``[from_us, to_us)``.
+
+        Only samples of the same boot and canonical cgroup path, and lying
+        inside the run interval ``[start, end)``, participate.  For every pair
+        of adjacent readings ``(t0, v0) -> (t1, v1)`` the observed increment
+        ``dv`` is constrained to ``[0, dt]``; counter regressions and
+        increments larger than the elapsed time are anomalies whose span is
+        treated as unknown.  Where the window cuts through a pair span, the
+        overlap receives a provable minimum and a feasible maximum stall
+        contribution.  One snapshot connection serves the whole evaluation.
+        """
+
+        conn = self.connect()
+        try:
+            interval = conn.execute(
+                """
+                SELECT id, boot_id, cgroup_path, start_monotonic, end_monotonic
+                FROM container_intervals
+                WHERE id = ?
+                """,
+                (interval_id,),
+            ).fetchone()
+            if interval is None:
+                raise LookupError(f"interval {interval_id} not found")
+            if interval["boot_id"] != boot_id:
+                raise LookupError(
+                    f"interval {interval_id} belongs to boot "
+                    f"{interval['boot_id']}, not {boot_id}"
+                )
+
+            start_us = int(round(interval["start_monotonic"] * 1_000_000))
+            end_us = int(round(interval["end_monotonic"] * 1_000_000))
+            if from_us < start_us or to_us > end_us:
+                raise ValueError(
+                    "assessment window must lie within the run interval "
+                    f"[{start_us}, {end_us}) microseconds"
+                )
+
+            cgroup_path = interval["cgroup_path"]
+            # Same-boot, same-cgroup evidence of this run only.  A reused path
+            # is a fresh cgroup incarnation, so readings outside the run must
+            # never bracket its windows.  Both run boundaries are inclusive: a
+            # reading at start/end is a valid bracket for windows inside the
+            # half-open run interval.
+            rows = conn.execute(
+                """
+                SELECT id, sampled_monotonic_us, full_total_us, batch_id
+                FROM memory_pressure_samples
+                WHERE boot_id = ? AND cgroup_path = ?
+                  AND sampled_monotonic_us >= ? AND sampled_monotonic_us <= ?
+                ORDER BY sampled_monotonic_us, id
+                """,
+                (boot_id, cgroup_path, start_us, end_us),
+            ).fetchall()
+            newest = conn.execute(
+                """
+                SELECT batch_id FROM memory_pressure_samples
+                WHERE boot_id = ? AND cgroup_path = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (boot_id, cgroup_path),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        high_watermark = newest["batch_id"] if newest is not None else ""
+
+        stall_min = 0
+        stall_max = 0
+        unknown_segments: list[PressureUnknownSegment] = []
+
+        def add_unknown(lo: int, hi: int, reason: str) -> None:
+            if hi <= lo:
+                return
+            # Merge with an adjacent segment carrying the same reason.
+            if unknown_segments and unknown_segments[-1].reason == reason and (
+                unknown_segments[-1].to_monotonic_us == lo
+            ):
+                unknown_segments[-1] = PressureUnknownSegment(
+                    from_monotonic_us=unknown_segments[-1].from_monotonic_us,
+                    to_monotonic_us=hi,
+                    reason=reason,  # type: ignore[arg-type]
+                )
+            else:
+                unknown_segments.append(
+                    PressureUnknownSegment(
+                        from_monotonic_us=lo,
+                        to_monotonic_us=hi,
+                        reason=reason,  # type: ignore[arg-type]
+                    )
+                )
+
+        readings = [(r["sampled_monotonic_us"], r["full_total_us"]) for r in rows]
+
+        # No usable adjacent reading before the first sample / after the last.
+        if not readings:
+            add_unknown(from_us, to_us, "uncovered")
+        else:
+            first_t = readings[0][0]
+            last_t = readings[-1][0]
+            if first_t > from_us:
+                add_unknown(from_us, min(first_t, to_us), "uncovered")
+            if last_t < to_us:
+                add_unknown(max(last_t, from_us), to_us, "uncovered")
+
+        for (t0, v0), (t1, v1) in zip(readings, readings[1:]):
+            dt = t1 - t0
+            dv = v1 - v0
+            lo = max(from_us, t0)
+            hi = min(to_us, t1)
+            if hi <= lo:
+                continue
+
+            if dv < 0:
+                add_unknown(lo, hi, "counter_regressed")
+                continue
+            if dv > dt:
+                add_unknown(lo, hi, "increment_exceeds_elapsed")
+                continue
+
+            overlap = hi - lo
+            outside = dt - overlap
+            # Minimum provable inside the overlap: at most `outside` of the
+            # increment can have happened outside it.
+            stall_min += max(0, dv - outside)
+            # Feasible maximum: no more than observed, no more than elapsed.
+            stall_max += min(dv, overlap)
+
+        unknown_elapsed = sum(
+            seg.to_monotonic_us - seg.from_monotonic_us for seg in unknown_segments
+        )
+        # Unknown spans carry no provable stall (min stays as computed) but may
+        # consist entirely of stall, so they extend the feasible maximum.
+        stall_max += unknown_elapsed
+
+        window_elapsed = to_us - from_us
+        ratio_lower = stall_min / window_elapsed
+        ratio_upper = stall_max / window_elapsed
+
+        if ratio_lower >= threshold_ratio:
+            verdict = "reached"
+        elif ratio_upper < threshold_ratio:
+            verdict = "below"
+        else:
+            verdict = "insufficient_evidence"
+
+        # Readings inside the window plus the immediate bracket readings on
+        # either side, which are the only ones whose adjacent pairs matter.
+        idx_lo = next(
+            (i for i, (t, _) in enumerate(readings) if t >= from_us), len(readings)
+        )
+        idx_hi = next(
+            (i for i, (t, _) in enumerate(readings) if t >= to_us), len(readings)
+        )
+        samples_used = min(len(readings), idx_hi + 1) - max(0, idx_lo - 1)
+        samples_used = max(0, samples_used)
+
+        return {
+            "boot_id": boot_id,
+            "interval_id": interval_id,
+            "cgroup_path": cgroup_path,
+            "from_monotonic_us": from_us,
+            "to_monotonic_us": to_us,
+            "window_elapsed_us": window_elapsed,
+            "threshold_ratio": threshold_ratio,
+            "verdict": verdict,
+            "stall_min_us": stall_min,
+            "stall_max_us": stall_max,
+            "ratio_lower_bound": ratio_lower,
+            "ratio_upper_bound": ratio_upper,
+            "unknown_elapsed_us": unknown_elapsed,
+            "unknown_segments": unknown_segments,
+            "samples_used": samples_used,
+            "evidence_batch_high_watermark": high_watermark,
+        }

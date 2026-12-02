@@ -21,6 +21,11 @@ from .models import (
     OomKillBatchRequest,
     OomKillBatchResponse,
     OomKillEntry,
+    PressureAssessmentRequest,
+    PressureAssessmentResponse,
+    PressureSampleBatchRequest,
+    PressureSampleBatchResponse,
+    PressureSampleListResponse,
 )
 
 
@@ -96,6 +101,24 @@ def create_app(database_path: str | None = None) -> FastAPI:
     ) -> IntervalBatchResponse:
         return IntervalBatchResponse(**db.ingest_intervals(payload.intervals))
 
+    @app.post(
+        "/api/v1/memory-pressure/samples",
+        response_model=PressureSampleBatchResponse,
+        status_code=201,
+        tags=["ingest"],
+        summary=(
+            "Backfill cgroup v2 memory.pressure 'full' samples; allowed before "
+            "the run interval is known (deduplicated per reading instant)"
+        ),
+    )
+    def ingest_pressure_samples(
+        payload: PressureSampleBatchRequest,
+        db: Database = Depends(get_db),
+    ) -> PressureSampleBatchResponse:
+        return PressureSampleBatchResponse(
+            **db.ingest_pressure_samples(payload.samples)
+        )
+
     # ----------------------------------------------------------------- queries
     @app.get(
         "/api/v1/boots/{boot_id}/intervals",
@@ -145,6 +168,62 @@ def create_app(database_path: str | None = None) -> FastAPI:
     def oom_kills(boot_id: str, db: Database = Depends(get_db)) -> dict:
         rows = db.list_oom_kills(boot_id)
         return {"boot_id": boot_id, "count": len(rows), "oom_kills": rows}
+
+    @app.get(
+        "/api/v1/boots/{boot_id}/memory-pressure/samples",
+        response_model=PressureSampleListResponse,
+        tags=["query"],
+        summary="List committed memory.pressure samples for a boot (audit)",
+    )
+    def list_pressure_samples(
+        boot_id: str, db: Database = Depends(get_db)
+    ) -> PressureSampleListResponse:
+        rows = db.list_pressure_samples(boot_id)
+        return PressureSampleListResponse(
+            boot_id=boot_id,
+            count=len(rows),
+            samples=rows,
+        )
+
+    @app.post(
+        "/api/v1/memory-pressure/assessments",
+        response_model=PressureAssessmentResponse,
+        tags=["query"],
+        summary=(
+            "Bound the full-stall ratio of one run interval over a window; "
+            "uses a single committed-data snapshot per evaluation"
+        ),
+        responses={
+            404: {
+                "description": (
+                    "The interval_id does not exist or belongs to another boot."
+                )
+            },
+            422: {
+                "description": (
+                    "The assessment window is not fully inside the run "
+                    "interval, or the request failed field validation."
+                )
+            },
+        },
+    )
+    def assess_pressure(
+        payload: PressureAssessmentRequest,
+        db: Database = Depends(get_db),
+    ) -> PressureAssessmentResponse:
+        try:
+            result = db.assess_pressure(
+                boot_id=payload.boot_id,
+                interval_id=payload.interval_id,
+                from_us=payload.from_monotonic_us,
+                to_us=payload.to_monotonic_us,
+                threshold_ratio=payload.threshold_ratio,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return PressureAssessmentResponse(**result)
 
     return app
 
