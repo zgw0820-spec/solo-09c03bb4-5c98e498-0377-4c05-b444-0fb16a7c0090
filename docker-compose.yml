@@ -1,0 +1,15 @@
+services:
+  oom-diagnoser:
+    build: .
+    image: oom-diagnoser:local
+    ports:
+      - "8000:8000"
+    environment:
+      OOM_DB_PATH: /data/oom.sqlite3
+    volumes:
+      # Named volume so diagnoses survive container recreation.
+      - oom-data:/data
+    restart: unless-stopped
+
+volumes:
+  oom-data:

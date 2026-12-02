@@ -1,0 +1,24 @@
+{
+  "entries": [
+    {
+      "boot_id": "b7f2c1a0-aa11-4c3d-9e2f-1234567890ab",
+      "journal_cursor": "s=5a3c1e4f;i=91d2c0;b=3f9a7e2b1c4d",
+      "event_monotonic": 812.417,
+      "task_memcg": "/kubepods.slice/kubepods-burstable.slice/pod-uid-7c1f.slice/ctr-3ab9f0.slice",
+      "oom_memcg": "/kubepods.slice/kubepods-burstable.slice/pod-uid-7c1f.slice",
+      "pid": 41122,
+      "process_name": "python3",
+      "message": "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/kubepods.slice/kubepods-burstable.slice/pod-uid-7c1f.slice,task_memcg=/kubepods.slice/kubepods-burstable.slice/pod-uid-7c1f.slice/ctr-3ab9f0.slice,task=python3,pid=41122,uid=0"
+    },
+    {
+      "boot_id": "b7f2c1a0-aa11-4c3d-9e2f-1234567890ab",
+      "journal_cursor": "s=5a3c1e4f;i=91d2c1;b=3f9a7e2b1c4d",
+      "event_monotonic": 1904.006,
+      "task_memcg": "/kubepods.slice/kubepods-burstable.slice/pod-uid-9d02.slice/ctr-77de10.slice",
+      "oom_memcg": null,
+      "pid": 51207,
+      "process_name": "node",
+      "message": "oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/kubepods.slice/kubepods-burstable.slice/pod-uid-9d02.slice/ctr-77de10.slice,task=node,pid=51207,uid=1000"
+    }
+  ]
+}

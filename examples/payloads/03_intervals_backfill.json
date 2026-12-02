@@ -1,0 +1,11 @@
+{
+  "intervals": [
+    {
+      "boot_id": "b7f2c1a0-aa11-4c3d-9e2f-1234567890ab",
+      "container_id": "77de10aa4b31",
+      "cgroup_path": "/kubepods.slice/kubepods-burstable.slice/pod-uid-9d02.slice/ctr-77de10.slice/",
+      "start_monotonic": 1750.0,
+      "end_monotonic": 1910.0
+    }
+  ]
+}
